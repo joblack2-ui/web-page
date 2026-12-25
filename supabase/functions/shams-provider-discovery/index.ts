@@ -101,6 +101,8 @@ async function discoverModels() {
         base_url: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
         protocol: "openai-chat-completions",
         anonymous_rpm: Math.floor(rpm),
+        status: "discovered",
+        cooldown_until: null,
         metadata: {
           category,
           tags: Array.isArray(m.tags) ? m.tags.slice(0, 12) : [],
@@ -128,14 +130,11 @@ async function discoverModels() {
 }
 
 async function readCandidates() {
-  const query = "/rest/v1/shams_discovered_providers?select=provider_id,model_id,model_name,anonymous_rpm,status,last_used_at,cooldown_until,failure_count&provider=eq.ovhcloud&status=neq.unavailable&order=last_used_at.asc.nullsfirst&limit=60";
+  const query = "/rest/v1/shams_discovered_providers?select=provider_id,model_id,model_name,anonymous_rpm,status,last_used_at,cooldown_until,failure_count,discovered_at&provider=eq.ovhcloud&status=neq.unavailable&order=last_used_at.asc.nullsfirst&limit=60";
   const response = await adminFetch(query);
   if (!response.ok) throw new Error("Provider registry read failed: " + response.status);
   const rows = await response.json();
-  const now = Date.now();
-  return (Array.isArray(rows) ? rows : []).filter((row: any) =>
-    !row.cooldown_until || Date.parse(row.cooldown_until) <= now
-  );
+  return Array.isArray(rows) ? rows : [];
 }
 
 async function updateProvider(providerId: string, patch: Record<string, unknown>) {
@@ -148,16 +147,21 @@ async function updateProvider(providerId: string, patch: Record<string, unknown>
 
 async function completeWithDiscoveredProvider(prompt: string) {
   let candidates = await readCandidates();
-  const newest = candidates.reduce((max: number, row: any) => Math.max(max, Date.parse(row.last_used_at || "1970-01-01T00:00:00Z")), 0);
-  const needsRefresh = candidates.length === 0 || Date.now() - newest > 24 * 60 * 60 * 1000;
+  const newestDiscovery = candidates.reduce((max: number, row: any) => Math.max(max, Date.parse(row.discovered_at || "1970-01-01T00:00:00Z")), 0);
+  const needsRefresh = candidates.length === 0 || Date.now() - newestDiscovery > 24 * 60 * 60 * 1000;
   if (needsRefresh) {
     await discoverModels();
     candidates = await readCandidates();
   }
-  if (!candidates.length) return { ok: false, error: "No currently eligible anonymous models found" };
+  const now = Date.now();
+  const ready = candidates.filter((row: any) =>
+    (!row.cooldown_until || Date.parse(row.cooldown_until) <= now) &&
+    (!row.last_used_at || now - Date.parse(row.last_used_at) >= 35000)
+  );
+  if (!ready.length) return { ok: false, error: "All discovered anonymous models are in their rate-limit cooldown" };
 
   const tried: string[] = [];
-  for (const model of candidates.slice(0, 2)) {
+  for (const model of ready.slice(0, 2)) {
     tried.push(model.model_name);
     await updateProvider(model.provider_id, { last_used_at: new Date().toISOString() });
     const controller = new AbortController();
