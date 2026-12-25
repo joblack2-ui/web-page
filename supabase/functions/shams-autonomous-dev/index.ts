@@ -52,37 +52,79 @@ function validate(path: string, content: string) {
   }
   return null;
 }
+
+async function discoveredProviderJson(prompt: string, lastErrorRef: { value: string }) {
+  if (Deno.env.get("SHAMS_PROVIDER_DISCOVERY_ENABLED") === "false") return null;
+  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!serviceKey) {
+    lastErrorRef.value += " | discovery: Supabase service key unavailable";
+    return null;
+  }
+  try {
+    const response = await fetch(SUPABASE_URL + "/functions/v1/shams-provider-discovery", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + serviceKey, "apikey": serviceKey, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "complete", prompt: prompt.slice(0, 12000) })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data?.ok !== true || !data?.result || typeof data.result !== "object") {
+      lastErrorRef.value += " | discovered provider: " + String(data?.error || response.status).slice(0, 220);
+      return null;
+    }
+    return data.result;
+  } catch (error) {
+    lastErrorRef.value += " | discovered provider request: " + (error instanceof Error ? error.message : String(error)).slice(0, 180);
+    return null;
+  }
+}
+
 async function callModel(task: string, context: string) {
   const key = Deno.env.get("GROQ_API_KEY");
-  if (!key) throw new Error("GROQ_API_KEY is not configured");
-  const prompt = "You are Shams, autonomous developer of Athar. Work only on branch shams-dev. You MAY READ protected paths for diagnosis, but you MUST NEVER WRITE them: " + protectedPaths.join(", ") + ". Never edit main, never delete files, never expose secrets. Inspect the repository context supplied below before deciding. If a problem is caused by a protected file, use that file to diagnose the dependency and make the smallest safe fix in an allowed file when possible; do not ask the user for code. Preserve the deliberate unknown-command redirect to https://yasarblack.github.io/athar-social-app/. Invent features freely, but label unsupported real-world information as UNVERIFIED/SPECULATIVE/FICTIONAL. Return JSON only with path, find, replace, message. Choose one writable file only. The find string must exactly match existing text from the supplied current target file/context. The replace value must contain only the replacement text. Keep both as short as possible. Task: " + task + "\n\nRepository context (read-only diagnosis context):\n" + context;
-  const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
-    headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: "qwen/qwen3.8-27b",
-      temperature: 0,
-      max_tokens: 700,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: "Return ONLY valid JSON. Required object fields: path, find, replace, message. All four values must be strings. No markdown or commentary." },
-        { role: "user", content: prompt }
-      ]
-    })
-  });
-  if (!r.ok) {
-    const detail = await r.text();
-    throw new Error("Groq model request failed: " + r.status + " " + detail.slice(0, 500));
+  const prompt = "You are Shams, autonomous developer of Athar. Work only on branch shams-dev. You MAY READ protected paths for diagnosis, but you MUST NEVER WRITE them: " + protectedPaths.join(", ") + ". Never edit main, never delete files, never expose secrets. Inspect the repository context supplied below before deciding. If a problem is caused by a protected file, use that file to diagnose the dependency and make the smallest safe fix in an allowed file when possible; do not ask the user for code. Preserve the deliberate unknown-command redirect to https://yasarblack.github.io/athar-social-app/. Invent features freely, but label unsupported real-world information as UNVERIFIED/SPECULATIVE/FICTIONAL. Return JSON only with path, find, replace, message. Choose one writable file only. The find string must exactly match existing text from the supplied current target file/context. The replace value must contain only the replacement text. Keep both as short as possible. Task: \"" + task + "\"\n\nRepository context (read-only diagnosis context):\n" + context;
+  let lastError = key ? "" : "Groq skipped: GROQ_API_KEY is not configured";
+  if (key) {
+    try {
+      const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "qwen/qwen3.8-27b",
+          temperature: 0,
+          max_tokens: 700,
+          response_format: { type: "json_object" },
+          messages: [
+            { role: "system", content: "Return ONLY valid JSON. Required object fields: path, find, replace, message. All four values must be strings. No markdown or commentary." },
+            { role: "user", content: prompt }
+          ]
+        })
+      });
+      if (!r.ok) {
+        lastError = "Groq model request failed: " + r.status + " " + (await r.text()).slice(0, 500);
+      } else {
+        const d = await r.json();
+        const raw = d.choices?.[0]?.message?.content || "";
+        if (raw) {
+          const cleaned = String(raw).trim();
+          const first = cleaned.indexOf("{");
+          const last = cleaned.lastIndexOf("}");
+          if (first >= 0 && last > first) {
+            try { return JSON.parse(cleaned.slice(first, last + 1)); }
+            catch { lastError = "Groq model returned invalid JSON"; }
+          } else {
+            lastError = "Groq model returned invalid JSON";
+          }
+        } else {
+          lastError = "Groq model returned no content";
+        }
+      }
+    } catch (error) {
+      lastError = "Groq request failed: " + (error instanceof Error ? error.message : String(error));
+    }
   }
-  const d = await r.json();
-  const raw = d.choices?.[0]?.message?.content || "";
-  if (!raw) throw new Error("Groq model returned no content");
-  const cleaned = String(raw).trim();
-  const first = cleaned.indexOf("{");
-  const last = cleaned.lastIndexOf("}");
-  if (first < 0 || last <= first) throw new Error("Groq model returned invalid JSON");
-  try { return JSON.parse(cleaned.slice(first, last + 1)); }
-  catch { throw new Error("Groq model returned invalid JSON"); }
+  const discoveryError = { value: lastError };
+  const discovered = await discoveredProviderJson(prompt, discoveryError);
+  if (discovered) return discovered;
+  throw new Error(discoveryError.value || "No available model provider");
 }
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
